@@ -203,14 +203,14 @@ Search the web for a SINGLE quick fact/lookup mid-task. For news / "today" / "la
 ```read_file
 <file path>
 ```
-Read a file and return its contents.""",
+Read a file from disk and return its contents. To save edits back to the same file, use write_file — NOT edit_document (edit_document only affects documents open in the editor panel).""",
 
     "write_file": """\
 ```write_file
 <file path>
 <file contents>
 ```
-Write content to a file. First line is the path, rest is the content.""",
+Write content to a file on disk. First line is the path, rest is the content. Use this to save changes to files you read with read_file.""",
 
     "create_document": """\
 ```create_document
@@ -228,7 +228,7 @@ old text to find
 new replacement text
 <<<END>>>
 ```
-PREFERRED way to change an existing document. Find exact text and replace it. Multiple FIND/REPLACE blocks per call OK. Use this for any edit smaller than a full rewrite — adding a function, fixing a bug, tweaking a section, renaming things. **If a document is open in the editor, treat it as the user's current context: don't ask which file they mean, and don't create a new one — just edit_document the active one.** Do NOT re-send the whole file with update_document for small changes.""",
+PREFERRED way to change an existing document **in the editor panel**. Find exact text and replace it. Multiple FIND/REPLACE blocks per call OK. Use this for any edit smaller than a full rewrite — adding a function, fixing a bug, tweaking a section, renaming things. **If a document is open in the editor, treat it as the user's current context: don't ask which file they mean, and don't create a new one — just edit_document the active one.** Do NOT re-send the whole file with update_document for small changes. Do NOT use this for files read from disk with read_file — use write_file instead.""",
 
     "update_document": """\
 ```update_document
@@ -596,6 +596,29 @@ def _build_system_prompt(
             f"subtract the offset above from the user's local time "
             f"(local {_now.strftime('%H:%M')} = {_utc.strftime('%H:%M')} UTC right now).\n\n"
         ) + agent_prompt
+    except Exception:
+        pass
+
+    # Filesystem access — tell the AI which dirs it can use with read_file/write_file
+    try:
+        from src.config import config as _cfg
+        _allowed = _cfg.filesystem.get_allowed_dirs()
+        if _allowed:
+            _alias_lines = []
+            _dir_lines = []
+            for d in _allowed:
+                import os as _os
+                _name = _os.path.basename(d.rstrip("/"))
+                _dir_lines.append(f"  - {d} (alias: \"{_name}\")")
+                _alias_lines.append(f"  - \"{_name}\" = {d}")
+            _dirs = "\n".join(_dir_lines)
+            _aliases = "\n".join(_alias_lines)
+            agent_prompt = (
+                f"## Filesystem access\n"
+                f"You may read and write files only inside these directories:\n{_dirs}\n"
+                f"When the user refers to a directory by its short name, resolve it to the full path:\n{_aliases}\n"
+                f"Example: user says \"Projects\" → use /app/userfiles/Projects as the base path.\n\n"
+            ) + agent_prompt
     except Exception:
         pass
 

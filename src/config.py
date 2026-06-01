@@ -106,13 +106,28 @@ class SecurityConfig(BaseSettings):
     
     model_config = SettingsConfigDict(env_prefix="SECURITY_")
 
+class FilesystemConfig(BaseSettings):
+    """Configuration for filesystem access granted to the AI agent."""
+
+    allowed_dirs: str = Field(
+        default="",
+        description="Comma-separated directories the agent may read/write. Empty = no restriction.",
+    )
+
+    model_config = SettingsConfigDict(env_prefix="FILESYSTEM_")
+
+    def get_allowed_dirs(self) -> List[str]:
+        return [p.strip() for p in self.allowed_dirs.split(",") if p.strip()]
+
+
 class AppConfig(BaseSettings):
     """Main application configuration combining all components."""
-    
+
     data: DataConfig = DataConfig()
     llm: LLMConfig = LLMConfig()
     search: SearchConfig = SearchConfig()
     security: SecurityConfig = SecurityConfig()
+    filesystem: FilesystemConfig = FilesystemConfig()
     
     # Application settings
     debug: bool = Field(default=False, description="Enable debug mode")
