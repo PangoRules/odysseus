@@ -1610,8 +1610,11 @@ async def do_generate_image(content: str, session_id: Optional[str] = None, owne
                 "Configure an OpenAI-compatible endpoint with image generation support."}
 
     # Detect if this is a GPT image model vs DALL-E vs local diffusion
-    is_gpt_image = "gpt-image" in model_id.lower()
-    is_dalle = "dall-e" in model_id.lower()
+    _mid_lower = model_id.lower()
+    is_gpt_image = "gpt-image" in _mid_lower or ("gpt" in _mid_lower and "image" in _mid_lower)
+    is_dalle = "dall-e" in _mid_lower
+    if is_dalle:
+        is_gpt_image = False
     is_local_diffusion = not is_gpt_image and not is_dalle
 
     # Build the images endpoint URL from the chat completions URL
@@ -1640,14 +1643,91 @@ async def do_generate_image(content: str, session_id: Optional[str] = None, owne
         else:
             payload["quality"] = "medium"
 
-    logger.info(f"Image generation: model={model_id}, size={size}, quality={quality}, prompt={prompt[:80]}")
+    logger.info(f"Image generation: model={model_id}, size={size}, quality={quality}, url={url}, images_url={images_url}, prompt={prompt[:80]}")
 
     try:
         # GPT image models can take 30-120s+ depending on quality
         async with httpx.AsyncClient(timeout=httpx.Timeout(connect=30.0, read=300.0, write=30.0, pool=30.0)) as client:
             resp = await client.post(images_url, json=payload, headers=headers)
 
-            if resp.status_code != 200:
+            # Some providers (e.g. OpenRouter) don't support /images/generations —
+            # fall back to chat completions which returns image URLs in message content.
+            if resp.status_code == 404:
+                logger.warning(f"Image gen: /images/generations 404 for {model_id}. Body[:200]: {resp.text[:200]}")
+                chat_payload = {
+                    "model": model_id,
+                    "messages": [{"role": "user", "content": prompt}],
+                }
+                chat_resp = await client.post(url, json=chat_payload, headers=headers)
+                if chat_resp.status_code != 200:
+                    return {"error": f"Image generation failed (chat fallback {chat_resp.status_code}): {chat_resp.text[:300]}"}
+                chat_data = chat_resp.json()
+                logger.info(f"Image gen chat fallback response keys: {list(chat_data.get('choices', [{}])[0].get('message', {}).keys())}")
+                found_b64 = None
+                found_url = None
+                try:
+                    msg = chat_data["choices"][0]["message"]
+                    # OpenRouter image models return images in msg['images'] as data URIs
+                    for img_block in (msg.get("images") or []):
+                        if isinstance(img_block, dict):
+                            img_url_val = (img_block.get("image_url") or {}).get("url", "")
+                            if img_url_val.startswith("data:image"):
+                                found_b64 = img_url_val  # data URI with embedded base64
+                                break
+                            elif img_url_val.startswith("http"):
+                                found_url = img_url_val
+                                break
+                    # Fallback: check content for URLs
+                    if not found_b64 and not found_url:
+                        import re as _re
+                        raw_content = msg.get("content") or ""
+                        if isinstance(raw_content, list):
+                            for block in raw_content:
+                                if isinstance(block, dict) and block.get("type") == "image_url":
+                                    raw_url = (block.get("image_url") or {}).get("url", "")
+                                    if raw_url.startswith("data:image"):
+                                        found_b64 = raw_url
+                                    else:
+                                        found_url = raw_url
+                                    break
+                        elif isinstance(raw_content, str):
+                            m = _re.search(r'https?://\S+\.(?:png|jpg|jpeg|webp|gif)(?:\?\S*)?', raw_content)
+                            if m:
+                                found_url = m.group(0)
+                except Exception as _pe:
+                    logger.warning(f"Image gen chat fallback parse error: {_pe}")
+
+                if found_b64:
+                    # Decode base64 data URI and save directly
+                    import re as _re2
+                    b64_match = _re2.match(r'data:image/(\w+);base64,(.+)', found_b64, _re2.DOTALL)
+                    if b64_match:
+                        ext = b64_match.group(1)
+                        img_dir = Path("data/generated_images")
+                        img_dir.mkdir(parents=True, exist_ok=True)
+                        filename = f"{uuid.uuid4().hex[:12]}.{ext}"
+                        img_path = img_dir / filename
+                        img_path.write_bytes(base64.b64decode(b64_match.group(2)))
+                        _local_url = f"/api/generated-image/{filename}"
+                        _gal_id = ""
+                        try:
+                            from src.database import SessionLocal as _GSL, GalleryImage as _GI
+                            _gid = str(uuid.uuid4())
+                            _gdb2 = _GSL()
+                            _gdb2.add(_GI(id=_gid, filename=filename, prompt=prompt, model=model_id, size=size, quality=payload.get("quality","medium"), session_id=session_id, owner=owner))
+                            _gdb2.commit(); _gdb2.close()
+                            _gal_id = _gid
+                        except Exception:
+                            pass
+                        return {"results": f"Generated image for: {prompt[:100]}", "image_url": _local_url, "image_id": _gal_id, "image_prompt": prompt, "image_model": model_id, "image_size": size, "image_quality": payload.get("quality", "medium")}
+                    else:
+                        return {"error": "Chat fallback: could not decode base64 image data"}
+                elif found_url:
+                    data = {"data": [{"url": found_url}]}
+                    images = data["data"]
+                else:
+                    return {"error": f"Chat fallback: no image found. Msg keys: {list(chat_data.get('choices',[{}])[0].get('message',{}).keys())}"}
+            elif resp.status_code != 200:
                 error_text = resp.text[:500]
                 try:
                     err_json = resp.json()
@@ -1655,9 +1735,10 @@ async def do_generate_image(content: str, session_id: Optional[str] = None, owne
                 except Exception:
                     pass
                 return {"error": f"Image generation failed ({resp.status_code}): {error_text}"}
+            else:
+                data = resp.json()
+                images = data.get("data", [])
 
-            data = resp.json()
-            images = data.get("data", [])
             if not images:
                 return {"error": "No images returned from API"}
 
@@ -1791,6 +1872,11 @@ async def dispatch_ai_tool(
         problem = content.split("\n", 1)[-1].strip()[:60]
         desc = f"ask_teacher: {problem}"
         result = await do_ask_teacher(content, session_id)
+
+    elif tool == "generate_image":
+        prompt = content.split("\n")[0].strip()
+        desc = f"generate_image: {prompt[:60]}"
+        result = await do_generate_image(content, session_id, owner=owner)
 
     else:
         desc = f"unknown ai tool: {tool}"

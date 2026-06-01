@@ -20,6 +20,41 @@ from src.tool_security import is_public_blocked_tool, owner_is_admin_or_single_u
 MAX_OUTPUT_CHARS = 10_000
 MAX_READ_CHARS = 20_000
 
+
+def _resolve_path_alias(path: str) -> str:
+    """Expand a short alias (e.g. 'Projects/foo') to its full container path."""
+    from src.config import config
+    allowed = config.filesystem.get_allowed_dirs()
+    if not allowed or os.path.isabs(path):
+        return path
+    parts = path.replace("\\", "/").split("/", 1)
+    alias = parts[0]
+    rest = parts[1] if len(parts) > 1 else ""
+    for d in allowed:
+        if os.path.basename(d.rstrip("/")) == alias:
+            return os.path.join(d, rest) if rest else d
+    return path
+
+
+def _is_path_allowed(path: str) -> bool:
+    """Return True if path is within a configured allowed directory (or no dirs configured)."""
+    from src.config import config
+    allowed = config.filesystem.get_allowed_dirs()
+    if not allowed:
+        return True
+    try:
+        resolved = os.path.realpath(os.path.abspath(path))
+    except Exception:
+        return False
+    for d in allowed:
+        try:
+            base = os.path.realpath(os.path.abspath(d))
+            if resolved == base or resolved.startswith(base + os.sep):
+                return True
+        except Exception:
+            continue
+    return False
+
 # Bash + python tools used to share a single 60s timeout. That's
 # enough for one-shot commands but starves real workloads (pip
 # install, ffmpeg conversions, etc.) — and worse, the agent saw the
@@ -194,7 +229,6 @@ _MCP_TOOL_MAP = {
     "read_file":      ("filesystem", "read_file"),
     "write_file":     ("filesystem", "write_file"),
     "web_search":     ("web_search", "web_search"),
-    "generate_image": ("image_gen",  "generate_image"),
 }
 
 
@@ -368,9 +402,11 @@ async def _direct_fallback(
             return {"output": output or "(no output)", "exit_code": rc or 0}
 
         if tool == "read_file":
-            path = content.split("\n", 1)[0].strip()
+            path = _resolve_path_alias(content.split("\n", 1)[0].strip())
             if not path:
                 return {"error": "read_file: path required", "exit_code": 1}
+            if not _is_path_allowed(path):
+                return {"error": f"read_file: {path}: not in an allowed directory (see FILESYSTEM_ALLOWED_DIRS)", "exit_code": 1}
             try:
                 # Run blocking read in a thread to keep the loop responsive
                 def _read():
@@ -390,10 +426,12 @@ async def _direct_fallback(
 
         if tool == "write_file":
             lines = content.split("\n", 1)
-            path = lines[0].strip()
+            path = _resolve_path_alias(lines[0].strip())
             body = lines[1] if len(lines) > 1 else ""
             if not path:
                 return {"error": "write_file: path required", "exit_code": 1}
+            if not _is_path_allowed(path):
+                return {"error": f"write_file: {path}: not in an allowed directory (see FILESYSTEM_ALLOWED_DIRS)", "exit_code": 1}
             try:
                 def _write():
                     import os
@@ -461,9 +499,8 @@ async def _direct_fallback(
                 output += "\n\n<!-- SOURCES:" + _json.dumps(sources) + " -->"
             return {"output": output, "exit_code": 0}
 
-        # manage_memory / generate_image still live as MCP servers
-        # (mcp_servers/{memory,image_gen}_server.py); the MCP path above
-        # handles them.
+        # manage_memory still lives as an MCP server (mcp_servers/memory_server.py).
+        # generate_image is now handled via dispatch_ai_tool above.
     except Exception as e:
         return {"error": f"{tool}: {e}", "exit_code": 1}
 
@@ -610,7 +647,7 @@ async def execute_tool_block(
     elif tool in ("chat_with_model", "create_session", "list_sessions",
                   "send_to_session", "pipeline",
                   "manage_session", "manage_memory", "list_models",
-                  "ui_control", "ask_teacher"):
+                  "ui_control", "ask_teacher", "generate_image"):
         from src.ai_interaction import dispatch_ai_tool
         desc, result = await dispatch_ai_tool(tool, content, session_id, owner=owner)
     elif tool == "manage_tasks":

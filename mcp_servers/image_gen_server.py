@@ -81,7 +81,8 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
 
         url, model_id, headers = _resolve_model(model_spec)
 
-        is_gpt_image = "gpt-image" in model_id.lower()
+        _mid_lower = model_id.lower()
+        is_gpt_image = "gpt-image" in _mid_lower or ("gpt" in _mid_lower and "image" in _mid_lower and "dall-e" not in _mid_lower)
         base_url = url.replace("/chat/completions", "").replace("/v1/messages", "").rstrip("/")
         images_url = base_url + "/images/generations"
 
